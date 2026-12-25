@@ -1678,7 +1678,7 @@ For installation, use the [official OpenCode instructions](https://opencode.ai/d
 
 The configuration is automatically detected from `.opencode/opencode.json`.
 
-#### Hook support via plugins
+#### Historical V1 hook mapping
 
 OpenCode's plugin system has 20+ event types:
 
@@ -1694,29 +1694,11 @@ OpenCode's plugin system has 20+ event types:
 
 #### Plugin installation
 
-**Option 1: Use directly**
-```bash
-cd ECC
-opencode
-```
-
-**Option 2: Install as npm package**
-```bash
-npm install ecc-universal@2.2.3
-```
-
-Then add to your `opencode.json`:
-```json
-{
-  "plugin": ["ecc-universal"]
-}
-```
-
-That npm plugin entry enables ECC's published OpenCode plugin module (hooks/events and plugin tools). It does **not** automatically add ECC's full command/agent/instruction catalog to your project config.
-
-For the full ECC OpenCode setup, either:
-- run OpenCode inside this repository, or
-- copy the bundled `.opencode/` config assets into your project and wire the `instructions`, `agent`, and `command` entries in `opencode.json`
+For OpenCode V2, [build and verify the fork's root package](.opencode/README.md#installation).
+The registry release `ecc-universal@2.2.3` has a V1 entry, even though the fork uses the same version number.
+Add the installed package directory to `plugins` in `opencode.json` once. The `ecc-hooks` plugin registers
+`changed-files` and `dependency-analyzer`. Project discovery is a separate way to load ECC; avoid loading both.
+Agents, commands and instructions are separate configuration assets.
 
 #### Documentation
 

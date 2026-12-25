@@ -18,7 +18,7 @@ OpenCode is an alternative CLI for AI-assisted development that supports **all**
 | Rules | `rules/*.md` | `instructions` array | Consolidated or separate |
 | MCP | Full support | Full support | Full parity |
 
-## Hook Migration
+## Historical V1 hook migration
 
 **OpenCode fully supports hooks** via its plugin system, which is actually MORE sophisticated than Claude Code with 20+ event types.
 
@@ -52,7 +52,7 @@ OpenCode is an alternative CLI for AI-assisted development that supports **all**
 }
 ```
 
-**OpenCode plugin (.opencode/plugins/prettier-hook.ts):**
+**Historical OpenCode V1 plugin (.opencode/plugins/prettier-hook.ts):**
 ```typescript
 export const PrettierPlugin = async ({ $ }) => {
   return {
@@ -81,12 +81,8 @@ The ECC OpenCode configuration includes translated hooks:
 
 ### 1. Install OpenCode
 
-```bash
-# Install OpenCode CLI
-npm install -g opencode
-# or
-curl -fsSL https://opencode.ai/install | bash
-```
+Follow the [official installation instructions](https://opencode.ai/docs/) for OpenCode V2.
+For hooks and tools only, skip the project template and follow [Plugin Installation](#plugin-installation).
 
 ### 2. Use the ECC OpenCode Configuration
 
@@ -97,7 +93,7 @@ The `.opencode/` directory in this repository contains the translated configurat
 ├── opencode.json              # Main configuration
 ├── plugins/                   # Hook plugins (translated from hooks.json)
 │   ├── ecc-hooks.ts           # All ECC hooks as plugins
-│   └── index.ts               # Plugin exports
+│   └── index.ts               # Inactive discovery stub
 ├── tools/                     # Custom tools
 │   ├── run-tests.ts           # Run test suite
 │   ├── check-coverage.ts      # Check coverage
@@ -280,27 +276,13 @@ After migration, ALL 23 commands are available:
 
 ## Plugin Installation
 
-### Option 1: Use ECC Configuration Directly
+The registry's `ecc-universal@2.2.3` is a historical V1 factory. For V2,
+[pack and verify the fork](README.md#installation) and add the absolute installed
+package directory to `plugins` in your existing `opencode.json`. Remove the old ECC
+entry when migrating. Choose either local project discovery or the package for `ecc-hooks`.
 
-The `.opencode/` directory contains everything pre-configured.
-
-### Option 2: Install as npm Package
-
-```bash
-npm install ecc-universal
-```
-
-Then in your `opencode.json`:
-```json
-{
-  "plugin": ["ecc-universal"]
-}
-```
-
-This only loads the published ECC OpenCode plugin module (hooks/events and exported plugin tools).
-It does **not** automatically inject ECC's full `agent`, `command`, or `instructions` config into your project.
-
-If you want the full ECC OpenCode workflow surface, use the repository's bundled `.opencode/opencode.json` as your base config or copy these pieces into your project:
+The V2 plugin registers `changed-files` and `dependency-analyzer`. To include catalog
+assets, review and merge only the entries you need:
 - `.opencode/commands/`
 - `.opencode/prompts/`
 - `.opencode/instructions/INSTRUCTIONS.md`
@@ -316,9 +298,9 @@ If you want the full ECC OpenCode workflow surface, use the repository's bundled
 
 ### Plugin Not Loading
 
-1. Verify plugin file exists in `.opencode/plugins/`
-2. Check TypeScript syntax is valid
-3. Ensure `plugin` array in `opencode.json` includes the path
+1. For a package install, verify `plugins` contains the installed directory once.
+2. Check that `.opencode/dist/index.js` exists inside that package.
+3. Verify the archive checksum and commit; the version alone cannot distinguish the fork.
 
 ### Agent Not Found
 
@@ -331,7 +313,7 @@ If you want the full ECC OpenCode workflow surface, use the repository's bundled
 1. Verify the command is defined in `opencode.json` or as `.md` file in `.opencode/commands/`
 2. Check the referenced agent exists
 3. Ensure the template uses `$ARGUMENTS` for user input
-4. If you installed only `plugin: ["ecc-universal"]`, note that npm plugin install does not auto-add ECC commands or agents to your project config
+4. The plugin alone does not add ECC commands or agents to your project config.
 
 ## Best Practices
 

@@ -1,61 +1,52 @@
 # OpenCode ECC Plugin
 
-> WARNING: This README is specific to OpenCode usage.
-> If you installed ECC via npm (e.g. `npm install opencode-ecc`), refer to the root README instead.
-
-ECC plugin for OpenCode - agents, commands, hooks, and skills.
+The `ecc-hooks` plugin registers hooks and two tools: `changed-files` and `dependency-analyzer`.
+Agents, commands, skills and instructions are separate assets.
 
 ## Installation
 
-## Installation Overview
+### OpenCode V2 package
 
-There are two ways to use ECC:
-
-1. **npm package (recommended for most users)**
-   Install via npm/bun/yarn and use the `ecc-install` CLI to set up rules and agents.
-
-2. **Direct clone / plugin mode**
-   Clone the repository and run OpenCode directly inside it.
-
-Choose the method that matches your workflow below.
-
-### Option 1: npm Package
+The registry's `ecc-universal@2.2.3` exports a V1 factory. The [fork](https://github.com/hoshiyomiX/ECC)
+uses the same version but exports a V2 definition. From a clean, reviewed fork checkout,
+run these commands at the repository root. Keep the commit and checksum with the release.
 
 ```bash
-npm install ecc-universal
+sha=$(git rev-parse HEAD)
+out=$(mktemp -d)
+npm ci --no-audit --no-fund
+npm run build:opencode
+npm pack --json --pack-destination "$out" > "$out/pack.json"
+file=$(node -p 'Object.values(require(process.argv[1]))[0].filename' "$out/pack.json")
+archive="$out/$file"
+echo "$sha"
+sha256sum "$archive"
+node tests/ci/opencode-v2-package.js "$archive"
 ```
 
-Add to your `opencode.json`:
+After `PASS`, install into a fresh release directory outside plugin discovery paths:
+
+```bash
+release="$HOME/.local/share/ecc/releases/$sha"
+npm install --prefix "$release" --ignore-scripts --omit=dev --no-audit --no-fund "$archive"
+echo "$release/node_modules/ecc-universal"
+```
+
+Append the printed absolute directory to `plugins` in your existing `opencode.json`. Example:
 
 ```json
 {
-  "plugin": ["ecc-universal"]
+  "plugins": ["/absolute/path/to/release/node_modules/ecc-universal"]
 }
 ```
 
-This loads the ECC OpenCode plugin module from npm:
-- hook/event integrations
-- bundled custom tools exported by the plugin
+The archive is for npm. OpenCode loads the installed package directory, not a `.tgz`,
+individual JS file or `plugins/index.ts` (an inactive stub).
 
-It does **not** auto-register the full ECC command/agent/instruction catalog in your project config. For the full OpenCode setup, either:
-- run OpenCode inside this repository, or
-- copy the relevant `.opencode/commands/`, `.opencode/prompts/`, `.opencode/instructions/`, and the `instructions`, `agent`, and `command` config entries into your own project
+### Project discovery and managed assets
 
-After installation, the `ecc-install` CLI is also available:
-
-```bash
-npx ecc-universal install typescript
-```
-
-### Option 2: Direct Use
-
-Clone and run OpenCode in the repository:
-
-```bash
-git clone https://github.com/affaan-m/ECC
-cd ECC
-opencode
-```
+Alternatively, run `opencode` in the prepared checkout for project discovery of
+`.opencode/` assets and local plugins. Use only one source for `ecc-hooks` per project.
 
 If you also want to apply the ECC home install
 (`node scripts/install-apply.js --target opencode --profile full`), build the
@@ -134,7 +125,7 @@ a pointer to this command if the build step is missing.
 | `/promote` | Promote project instincts |
 | `/projects` | List known projects |
 
-### Plugin Hooks
+### Historical V1 hook names
 
 | Hook | Event | Purpose |
 |------|-------|---------|
@@ -159,20 +150,16 @@ not run ECC's canonical Bash guards or reject commands such as
 `git commit --no-verify`. Native OpenCode permission rules remain the execution
 boundary; configured native denies take precedence over ECC read suggestions.
 
-### Custom Tools
+### Custom Tools in V2
+
+The transform registers only these two tools, regardless of other exports in `tools/index.ts`.
 
 | Tool | Description |
 |------|-------------|
-| run-tests | Run test suite with options |
-| check-coverage | Analyze test coverage |
-| security-audit | Security vulnerability scan |
-| format-code | Detect formatter and return command |
-| lint-check | Detect linter and return command |
-| git-summary | Generate git summary with branch, status, and diff |
 | changed-files | List files changed in session as a navigable tree |
-| dependency-analyzer | Analyze dependencies for outdated, vulnerable, and unused packages |
+| dependency-analyzer | Inventory dependencies declared in project manifests |
 
-## Hook Event Mapping
+## Historical V1 Hook Event Mapping
 
 OpenCode's plugin system maps to Claude Code hooks:
 
@@ -242,9 +229,7 @@ The reference config intentionally leaves model selection to OpenCode. Connect a
 provider and select a model in OpenCode; ECC's primary agent uses that global
 selection, and its subagents inherit the invoking primary agent's model.
 
-## License
-
-MIT
+## Loader compatibility
 
 Home-target installations keep `plugins/index.ts` inert even with hooks enabled.
 The default plugin entry targets OpenCode 2.x. OpenCode 1.x's function-only
@@ -253,12 +238,16 @@ surface, not automatic V1 package compatibility.
 
 OpenCode 2.x loads plugins by scanning every root-level file in a plugins
 directory; it does **not** accept configured file paths — an entry like
-`"./plugins/ecc-hooks.ts"` in the `plugin` array logs
+`"./plugins/ecc-hooks.ts"` in the `plugins` array logs
 "configured plugin path must be a directory" and is skipped, so the config ships
-without any `plugin` entry and `plugins/ecc-hooks.ts` is discovered from the
+without any `plugins` entry and `plugins/ecc-hooks.ts` is discovered from the
 directory. The barrel stays a distinct-id stub (`ecc-hooks-entry`) because
 re-exporting the real definition from `index.ts` would register the id
 `ecc-hooks` twice — once per discovered entry — and OpenCode marks every entry
 after the first as failed (`Duplicate plugin ID`). The source and published
 package barrel remain available for module imports; the package `./plugins`
 subpath maps to the live `dist/plugins/ecc-hooks.js` entry point.
+
+## License
+
+MIT
