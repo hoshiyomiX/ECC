@@ -282,6 +282,12 @@ jobs:
           ECC_RELEASE_SHA256: ${{ needs.pack-installer.outputs.package_sha256 }}
         run: node tests/ci/packed-artifact-lifecycle.js
 
+      - name: Verify installed OpenCode V2 tools
+        if: runner.os == 'Linux'
+        env:
+          ECC_RELEASE_PACKAGE: ${{ github.workspace }}/release-artifacts/${{ needs.pack-installer.outputs.package_file }}
+        run: node tests/ci/opencode-v2-package.js "$ECC_RELEASE_PACKAGE"
+
       - name: Verify packed Copilot quality gate
         env:
           ECC_RELEASE_PACKAGE: release-artifacts/${{ needs.pack-installer.outputs.package_file }}

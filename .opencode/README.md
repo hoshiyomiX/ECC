@@ -32,16 +32,45 @@ npm install --prefix "$release" --ignore-scripts --omit=dev --no-audit --no-fund
 echo "$release/node_modules/ecc-universal"
 ```
 
-Append the printed absolute directory to `plugins` in your existing `opencode.json`. Example:
+Test the printed absolute directory in a sandbox first. Example sandbox `opencode.json`:
 
 ```json
 {
+  "$schema": "https://opencode.ai/config.json",
   "plugins": ["/absolute/path/to/release/node_modules/ecc-universal"]
 }
 ```
 
 The archive is for npm. OpenCode loads the installed package directory, not a `.tgz`,
 individual JS file or `plugins/index.ts` (an inactive stub).
+
+### Host verification and rollback
+
+The package probe runs both tools against a fixture and checks session isolation and
+cleanup. To verify discovery and reloads on the host:
+
+1. Use a temporary project outside the checkout with a small `package.json`. Set fresh
+   `HOME`, `XDG_{CONFIG,CACHE,DATA,STATE}_HOME`, `OPENCODE_CONFIG_DIR` and
+   `ECC_AGENT_DATA_HOME` directories. Put the sandbox config in `OPENCODE_CONFIG_DIR`.
+   Start `opencode --standalone` there with a local mock model and no credentials.
+2. After initialization, use the plugin panel or `opencode api get /api/plugin` **on
+   that same private server**. Check `location` and require exactly one `data[]` entry
+   with `id: ecc-hooks`, `state.status: active` and `source.path` matching the installed
+   package. Reject any failed ECC entry. Check the host tool list for both tools.
+3. Run `dependency-analyzer` and compare the inventory to the manifest. Write and
+   patch `sample.txt` in session A. `changed-files` should report it once as `added`;
+   in session B expect `changed: false` in JSON. Run `/reload` twice, checking for a
+   single active plugin and one of each tool after each reload. Remove the entry and
+   reload to verify both tools disappear. Repeat with existing plugins in their usual order.
+
+**Termux result:** OpenCode 2.4.4 with a local mock model passed these checks on the
+packed fork at `8fe0b6ec`, including coexistence with Superpowers, Git Creds and Smart Compact.
+
+**Activation:** Append only the tested directory to the existing `plugins` array,
+preserving plugin order. Reload and verify in an ordinary project outside the checkout.
+**Rollback:** If ECC fails, appears twice or interferes with another plugin, remove
+only the new entry or restore its previous release path. Run `/reload` and confirm
+the previous plugin and tool lists are restored.
 
 ### Project discovery and managed assets
 
