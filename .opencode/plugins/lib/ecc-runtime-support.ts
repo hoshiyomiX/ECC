@@ -20,7 +20,27 @@ export interface ToolArgs {
 export interface ToolInput {
   tool: string
   callID?: string
+  sessionID?: string
+  status?: "completed" | "error"
   args?: ToolArgs
+}
+
+export type FileChange = { path: string; type: "added" | "modified" | "deleted" }
+
+/** Core 2.4.4 reports the destination alone for moves. Never infer changes from patch text. */
+export function patchChanges(result: unknown): FileChange[] {
+  const files: unknown = (result as LooseRecord | null)?.metadata?.files
+  if (!Array.isArray(files)) return []
+  const changes = new Map<string, FileChange>()
+  for (const entry of files) {
+    const { file, status } = entry ?? {}
+    if (typeof file !== "string" || !file.trim() || file.includes("\0")) continue
+    if (status !== "added" && status !== "modified" && status !== "deleted") continue
+    const key = path.normalize(file)
+    const type = status === "modified" && changes.get(key)?.type === "added" ? "added" : status
+    changes.set(key, { path: file, type })
+  }
+  return [...changes.values()]
 }
 
 export interface PermissionEvent {

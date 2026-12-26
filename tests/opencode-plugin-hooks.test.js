@@ -287,6 +287,30 @@ async function main() {
   process.on("unhandledRejection", (reason) => unhandledRejections.push(reason))
   installSpawnSpy()
   const { ECCHooksPlugin, default: definition } = await loadPlugin()
+  const strictMutation = (check) => () => withTempProject([], async (directory) => {
+    const previousProfile = process.env.ECC_HOOK_PROFILE
+    process.env.ECC_HOOK_PROFILE = "strict"
+    const ctx = createMockV2Context(directory)
+    const sessionID = "ses_mutation"
+    let dispose
+    try {
+      dispose = await definition.setup(ctx)
+      const store = await import("../.opencode/dist/plugins/lib/changed-files-store.js")
+      store.clearChanges()
+      resetSpawns()
+      const files = async () => {
+        const result = await ctx.state.tools.get("changed-files").execute({ format: "json" }, { sessionID })
+        return JSON.parse(result.content).files ?? []
+      }
+      const before = event => ctx.state.handlers["tool.execute.before"]({ sessionID, ...event })
+      const after = event => ctx.state.handlers["tool.execute.after"]({ sessionID, ...event })
+      await check({ before, after, files })
+    } finally {
+      await dispose?.()
+      restoreEnv({ ECC_HOOK_PROFILE: previousProfile })
+      resetSpawns()
+    }
+  })
   const tests = [
     [
       "plugin initializes and hooks stay usable when plugins/lib is missing",
@@ -1200,6 +1224,57 @@ async function main() {
       }),
     ],
     [
+      "V2 failed writes and edits leave no changes, strict checks or stale pending write",
+      strictMutation(async ({ before, after, files }) => {
+        const write = { tool: "write", id: "w1", input: { path: "failed.ts" } }
+        await before(write)
+        await after({ ...write, status: "error" })
+        await after({ tool: "edit", id: "e1", input: { path: "missing.ts" }, status: "error" })
+        assert.strictEqual(spawnCalls.length, 0)
+        assert.deepStrictEqual(await files(), [])
+        await after({ ...write, status: "completed", result: {} })
+        assert.deepStrictEqual(await files(), [{ path: "failed.ts", changeType: "modified" }])
+      }),
+    ],
+    [
+      "V2 new writes stay added after edits and format once per call",
+      strictMutation(async ({ before, after, files }) => {
+        const write = { tool: "write", id: "w2", input: { path: "new.ts" } }
+        await before(write)
+        await after({ ...write, status: "completed", result: {} })
+        assert.strictEqual(spawnCalls.length, 1)
+        assert.deepStrictEqual(await files(), [{ path: "new.ts", changeType: "added" }])
+        await after({ tool: "edit", id: "e2", input: write.input, status: "completed", result: {} })
+        assert.deepStrictEqual(await files(), [{ path: "new.ts", changeType: "added" }])
+        assert.strictEqual(spawnCalls.filter(c => c.args.join(" ").includes("prettier")).length, 2)
+      }),
+    ],
+    [
+      "V2 patch uses only successful file metadata and formats each surviving path once",
+      strictMutation(async ({ after, files }) => {
+        const patch = { tool: "patch", id: "p1", input: { patchText: "*** Add File: guessed.ts" } }
+        const result = { metadata: { files: [
+          { file: "a.ts", status: "added" }, { file: "a.ts", status: "added" },
+          { file: "b.ts", status: "modified" }, { file: "c.ts", status: "deleted" },
+          null, { file: " ", status: "added" }, { file: "unknown.ts", status: "moved" },
+        ] } }
+        await after({ ...patch, status: "error", result })
+        await after({ ...patch, id: "p2", status: "completed", result: {} })
+        await after({ ...patch, id: "p-output", status: "completed", output: result })
+        assert.deepStrictEqual(await files(), [])
+        assert.strictEqual(spawnCalls.length, 0)
+        await after({ ...patch, id: "p3", status: "completed", result })
+        assert.deepStrictEqual(await files(), [
+          { path: "a.ts", changeType: "added" }, { path: "b.ts", changeType: "modified" },
+          { path: "c.ts", changeType: "deleted" },
+        ])
+        const formats = spawnCalls.map(c => c.args.join(" ")).filter(args => args.includes("prettier"))
+        assert.strictEqual(formats.length, 2)
+        assert.ok(formats.some(args => args.includes("a.ts")))
+        assert.ok(formats.some(args => args.includes("b.ts")))
+      }),
+    ],
+    [
       "V2 maps the shell tool id and runs post-edit hooks from completed write/edit calls",
       async () => withTempProject([], async (projectDir) => {
         const mod = await loadPlugin()
@@ -1230,6 +1305,10 @@ async function main() {
           // OpenCode 2 publishes no file.edited event; a completed edit with
           // V2's `{ path }` input must still run the post-edit hook.
           lines.length = 0
+          await ctx.state.handlers["tool.execute.after"]({
+            tool: "shell", id: "s2", input: { command: "gh pr create" }, status: "error",
+          })
+          assert.ok(!lines.some(line => line.includes("PR created")))
           await ctx.state.handlers["tool.execute.after"]({
             tool: "edit", id: "e1", input: { path: "src/a.ts" }, status: "completed", result: {},
           })

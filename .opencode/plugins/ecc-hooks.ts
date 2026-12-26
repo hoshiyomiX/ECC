@@ -128,16 +128,7 @@ export const ECCHooksPluginDefinition = {
       ) {
         args = { ...args, filePath: args.path }
       }
-      return { tool, callID: event.callID ?? event.id, args }
-    }
-
-    // OpenCode 2's public event stream has no `file.edited`, so V1's
-    // post-edit hook (formatter, console.log warning, idle audit input) is
-    // driven from the completed write/edit tool call instead.
-    const editedPath = (input: ToolInput): string | null => {
-      if (input.tool !== "write" && input.tool !== "edit") return null
-      const p = input.args?.filePath ?? input.args?.path
-      return typeof p === "string" && p.trim() ? p : null
+      return { tool, callID: event.id ?? event.callID, sessionID: event.sessionID, status: event.status, args }
     }
 
     logStartup(directory)
@@ -175,11 +166,8 @@ export const ECCHooksPluginDefinition = {
           // skill tracker reads error fields (isError/is_error/status/error) off
           // `tool_response` itself; a `{ result: … }` wrapper made failed skill
           // runs look like successes.
-          await hooks["tool.execute.after"](input, event.status === "error"
-            ? { is_error: true }
-            : event.result ?? event.output)
-          const edited = event.status === "error" ? null : editedPath(input)
-          if (edited) await hooks["file.edited"]({ path: edited })
+          const result = input.tool === "patch" ? event.result : event.result ?? event.output
+          await hooks["tool.execute.after"](input, event.status === "error" ? { is_error: true } : result)
         })),
       )
     }

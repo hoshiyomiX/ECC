@@ -3,10 +3,10 @@ import * as fs from "fs"
 import * as path from "path"
 import { pathToFileURL } from "url"
 import {
-  ECC_ROOT_PROBES, countConsoleLogs, findEccRootDir, getECCVersion, loadToolModule, run,
+  ECC_ROOT_PROBES, countConsoleLogs, findEccRootDir, getECCVersion, loadToolModule, patchChanges, run,
 } from "./ecc-runtime-support.ts"
 import type {
-  HookProfile, LooseRecord, PermissionEvent, ToolArgs, ToolInput,
+  FileChange, HookProfile, LooseRecord, PermissionEvent, ToolArgs, ToolInput,
 } from "./ecc-runtime-support.ts"
 
 /** The shared runtime: every hook body lives here exactly once. */
@@ -31,8 +31,8 @@ export async function createEccRuntime(input: {
   const worktreePath = input.worktree || input.directory || process.cwd()
 
   const editedFiles = new Set<string>()
-  const pendingToolChanges = new Map<string, { path: string; type: "added" | "modified" }>()
-  let writeCounter = 0
+  const pendingToolChanges = new Map<string, FileChange>()
+  const writeKey = (input: ToolInput) => input.callID ?? `path:${getFilePath(input.args)}`
 
   function resolvePath(p: string): string {
     if (path.isAbsolute(p)) return p
@@ -185,14 +185,11 @@ export async function createEccRuntime(input: {
   }
 
   /**
-   * Prettier auto-format + console.log warning + change tracking.
+   * Prettier auto-format + console.log warning.
    * (Equivalent to Claude Code PostToolUse hook for prettier.)
    */
-  const onFileEdited = async (event: { path: string }) => {
+  const postEdit = async (event: { path: string }) => {
     try {
-      editedFiles.add(event.path)
-      changedFilesStore?.recordChange?.(event.path, "modified")
-
       // Auto-format JS/TS files (strict profile only: it shells out).
       if (hookEnabled("post:edit:format", ["strict"]) && /\.(?:[cm]?[jt]s|[jt]sx)$/.test(event.path)) {
         try {
@@ -228,6 +225,26 @@ export async function createEccRuntime(input: {
     }
   }
 
+  const recordChanges = async (changes: FileChange[], runPostEdit: boolean) => {
+    if (!changes.length) return
+    const previous = changedFilesStore?.getChanges()
+    for (const change of changes) {
+      const relative = path.relative(worktreePath, resolvePath(change.path))
+      const type = change.type === "modified" && previous?.get(relative) === "added" ? "added" : change.type
+      changedFilesStore?.recordChange(change.path, type)
+      if (type === "deleted") editedFiles.delete(change.path)
+      else if (runPostEdit) editedFiles.add(change.path)
+    }
+    if (runPostEdit) {
+      for (const change of changes) {
+        if (change.type !== "deleted") await postEdit(change)
+      }
+    }
+  }
+
+  const onFileEdited = (event: { path: string }) =>
+    recordChanges([{ path: event.path, type: "modified" }], true)
+
   /**
    * Advisory pre-tool callback: change bookkeeping, git-push/tmux reminders,
    * and doc-file warnings. This does not invoke canonical ECC Bash guards.
@@ -244,8 +261,7 @@ export async function createEccRuntime(input: {
           } catch {
             type = "modified"
           }
-          const key = input.callID ?? `write-${++writeCounter}-${filePath}`
-          pendingToolChanges.set(key, { path: filePath, type })
+          pendingToolChanges.set(writeKey(input), { path: filePath, type })
         }
       }
 
@@ -295,19 +311,18 @@ export async function createEccRuntime(input: {
    */
   const onToolAfter = async (input: ToolInput, output: unknown) => {
     try {
+      const key = input.tool === "write" ? writeKey(input) : undefined
+      const pending = key === undefined ? undefined : pendingToolChanges.get(key)
+      if (key !== undefined) pendingToolChanges.delete(key)
+      const isSkill = input.tool.trim().toLowerCase() === "skill"
+      if (input.status === "error" && !isSkill) return
+
+      // V1 dispatches file.edited separately. V2 only has the completed tool event.
       const filePath = getFilePath(input.args)
-      if (input.tool === "edit" && filePath) {
-        changedFilesStore?.recordChange?.(filePath, "modified")
-      }
-      if (input.tool === "write" && filePath) {
-        const key = input.callID ?? `write-${++writeCounter}-${filePath}`
-        const pending = pendingToolChanges.get(key)
-        if (pending) {
-          changedFilesStore?.recordChange?.(pending.path, pending.type)
-          pendingToolChanges.delete(key)
-        } else {
-          changedFilesStore?.recordChange?.(filePath, "modified")
-        }
+      if ((input.tool === "write" || input.tool === "edit") && filePath) {
+        await recordChanges([pending ?? { path: filePath, type: "modified" }], input.status === "completed")
+      } else if (input.tool === "patch" && input.status === "completed") {
+        await recordChanges(patchChanges(output), true)
       }
 
       // Check if a TypeScript file was edited
@@ -339,11 +354,7 @@ export async function createEccRuntime(input: {
       // Skill telemetry (#2463). OpenCode's tool is named `skill`, so the
       // harness-side name is matched here (case-insensitively) and the payload
       // is handed over in the shape the tracker already understands.
-      if (
-        hookEnabled("post:skill:track", ["standard", "strict"]) &&
-        typeof input.tool === "string" &&
-        input.tool.trim().toLowerCase() === "skill"
-      ) {
+      if (hookEnabled("post:skill:track", ["standard", "strict"]) && isSkill) {
         try {
           recordSkillRun?.({
             tool_name: "Skill",
@@ -446,7 +457,7 @@ export async function createEccRuntime(input: {
     let changeType: "added" | "modified" | "deleted" = "modified"
     if (event.type === "create" || event.type === "add") changeType = "added"
     else if (event.type === "delete" || event.type === "remove") changeType = "deleted"
-    changedFilesStore?.recordChange?.(event.path, changeType)
+    await recordChanges([{ path: event.path, type: changeType }], false)
     if (event.type === "change" && /\.(ts|tsx|js|jsx)$/.test(event.path)) {
       editedFiles.add(event.path)
     }
