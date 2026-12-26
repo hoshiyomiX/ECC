@@ -309,7 +309,16 @@ async function main() {
         store.recordChange("src/new-file.ts", "added")
 
         try {
+          store.initStore(projectDir)
+          assert.strictEqual(store.hasChanges(), true, "V1 reinitialization preserves existing changes")
           const context = createMockContext(projectDir)
+          const isolated = store.createChangedFilesStore(projectDir)
+          isolated.recordChange(path.join(projectDir, "nested", "isolated.ts"), "deleted")
+          const tree = await tools.changedfiles.execute({}, { ...context, changedFilesStore: isolated })
+          assert.match(tree, /nested\/\s+isolated\.ts \(-\)/)
+          assert.doesNotMatch(tree, /example\.ts/)
+          isolated.clearChanges()
+          assert.strictEqual(isolated.hasChanges(), false)
           const result = await tools.changedfiles.execute({ format: "json" }, context)
           const parsed = JSON.parse(result)
           assert.strictEqual(parsed.changed, true)

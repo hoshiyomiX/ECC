@@ -24,8 +24,7 @@
  *   (V2 tool id `shell` is matched as V1 `bash`)
  * - file.edited                -> completed write/edit in execute.after
  *                                 (V2 publishes no file.edited event)
- * - file.watcher / session.* / todo.updated
- *                              -> ctx.event.subscribe() filtered by type
+ * - session.created/idle/deleted -> ctx.event.subscribe() filtered by location
  * - shell.env                  -> ctx.shell.hook("create.before")
  * - experimental.session.compacting -> ctx.session.hook("compaction")
  * - permission.ask             -> ctx.permission.hook("evaluate")
@@ -70,8 +69,8 @@ const PLUGIN_DIR = resolvePluginDir()
 // .opencode/plugins; OpenCode 2.x also treats plugins/index.ts and the
 // directory entrypoint as separate load entries. The directory config now
 // points at ecc-hooks.ts directly and plugins/index.ts is an inert
-// distinct-id stub, but we keep a per-directory guard so the V2 hook set is
-// registered only once per process *and* per project directory even if a
+// distinct-id stub, but we keep a location guard so the V2 hook set is
+// registered only once per directory and workspace even if a
 // future layout double-instantiates this module. The guard applies to V2
 // domain registration only; the V1 factory stays constructible on demand
 // (tests and legacy loaders instantiate it per project).
@@ -102,16 +101,12 @@ export const ECCHooksPlugin = async (input: {
 
 export const ECCHooksPluginDefinition = {
   id: "ecc-hooks",
-  async setup(ctx: any): Promise<() => void> {
+  async setup(ctx: any): Promise<() => Promise<void>> {
     const directory: string = ctx?.location?.directory ?? process.cwd()
+    const workspaceID = ctx?.location?.workspaceID
+    const locationKey = JSON.stringify([directory, workspaceID])
 
-    if (registeredDirectories.has(directory)) {
-      return () => {}
-    }
-    registeredDirectories.add(directory)
-
-    const runtime = await createEccRuntime({ directory, worktree: directory }, PLUGIN_DIR)
-    const { hooks, worktreePath } = runtime
+    if (registeredDirectories.has(locationKey)) return async () => {}
 
     // Normalize a V2 tool-hook event into the V1 ToolInput shape so both
     // surfaces share one implementation. OpenCode 2 renamed the V1 `bash`
@@ -130,8 +125,6 @@ export const ECCHooksPluginDefinition = {
       }
       return { tool, callID: event.id ?? event.callID, sessionID: event.sessionID, status: event.status, args }
     }
-
-    logStartup(directory)
 
     // ------------------------------------------------------------------
     // Registration on the V2 domains (each guarded so a missing domain in an
@@ -157,6 +150,10 @@ export const ECCHooksPluginDefinition = {
     // half-way through can be rolled back (T10): already-registered hooks are
     // disposed and the directory guard is released for a later retry.
     const registerDomains = async (): Promise<void> => {
+    const runtime = await createEccRuntime({ directory, worktree: directory, sessionScoped: true }, PLUGIN_DIR)
+    registrations.push(runtime)
+    const { hooks, worktreePath } = runtime
+    logStartup(directory)
     if (typeof ctx?.tool?.hook === "function") {
       registrations.push(await ctx.tool.hook("execute.before", safe("execute.before", (event: LooseRecord) => hooks["tool.execute.before"](toToolInput(event), {}))))
       registrations.push(
@@ -190,8 +187,8 @@ export const ECCHooksPluginDefinition = {
         await ctx.session.hook(
           "compaction",
           safe("compaction", (event: LooseRecord) => {
-            event.system = event.system ?? []
-            event.system.push({ type: "text", text: runtime.buildCompactionContext() })
+            const text = runtime.buildCompactionContext(event.sessionID)
+            event.system = [...(event.system ?? []), { type: "text", text }]
           }),
         ),
       )
@@ -227,7 +224,8 @@ export const ECCHooksPluginDefinition = {
             },
             execute: async (input: any, context: any) => {
               const mod = await loadToolModule("changed-files", PLUGIN_DIR)
-              const result = await mod.execute(input ?? {}, { ...context, directory: worktreePath, worktree: worktreePath })
+              const changedFilesStore = runtime.getSessionState(context?.sessionID).store
+              const result = await mod.execute(input ?? {}, { changedFilesStore })
               return { content: String(result) }
             },
           })
@@ -263,38 +261,19 @@ export const ECCHooksPluginDefinition = {
     // Event-driven hooks: V1 returned keyed handlers; V2 delivers these as
     // public server events on a subscription stream.
     if (typeof ctx?.event?.subscribe === "function") {
+      const types = ["session.created", "session.idle", "session.deleted"]
+      const events = ctx.event.subscribe({ types, signal: controller.signal })
       void (async () => {
         try {
-          for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+          for await (const event of events) {
+            if (controller.signal.aborted) break
             const type: string = event?.type ?? ""
-            const props: LooseRecord = event?.properties ?? event ?? {}
+            if (!types.includes(type) || event.location?.directory !== directory ||
+                event.location.workspaceID !== workspaceID) continue
+            const sessionID = event.data?.sessionID
+            if (typeof sessionID !== "string" || !sessionID) continue
             try {
-              switch (type) {
-                case "file.edited": {
-                  const p = props.file ?? props.path ?? props.filePath
-                  if (typeof p === "string") await hooks["file.edited"]({ path: p })
-                  break
-                }
-                case "file.watcher.updated": {
-                  const p = props.file ?? props.path
-                  if (typeof p === "string") await hooks["file.watcher.updated"]({ path: p, type: String(props.type ?? "") })
-                  break
-                }
-                case "session.created":
-                  await hooks["session.created"]()
-                  break
-                case "session.idle":
-                  await hooks["session.idle"]()
-                  break
-                case "session.deleted":
-                  await hooks["session.deleted"]()
-                  break
-                case "todo.updated":
-                  await hooks["todo.updated"]({ todos: Array.isArray(props.todos) ? props.todos : [] })
-                  break
-                default:
-                  break
-              }
+              await hooks[type](sessionID)
             } catch (error: unknown) {
               const errorMessage = error instanceof Error ? error.message : String(error)
               console.debug(`[ecc] event ${type} handler failed: ${errorMessage}`)
@@ -310,22 +289,20 @@ export const ECCHooksPluginDefinition = {
     }
     }
 
-    // T10: if any registration after the guard was taken throws, dispose the
-    // registrations already made and release the directory guard so a later
-    // load attempt can succeed instead of being silently skipped forever.
-    try {
-      await registerDomains()
-    } catch (error: unknown) {
+    const dispose = async () => {
+      if (controller.signal.aborted) return
       controller.abort()
-      registeredDirectories.delete(directory)
       await disposeRegistrations(registrations)
-      throw error
+      registeredDirectories.delete(locationKey)
     }
 
-    return async () => {
-      controller.abort()
-      registeredDirectories.delete(directory)
-      await disposeRegistrations(registrations)
+    registeredDirectories.add(locationKey)
+    try {
+      await registerDomains()
+      return dispose
+    } catch (error: unknown) {
+      await dispose()
+      throw error
     }
   },
 }

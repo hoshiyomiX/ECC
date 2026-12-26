@@ -2,14 +2,7 @@ import * as path from "path"
 
 export type ChangeType = "added" | "modified" | "deleted"
 
-const changes = new Map<string, ChangeType>()
-let worktreeRoot = ""
-
-export function initStore(worktree: string): void {
-  worktreeRoot = worktree || process.cwd()
-}
-
-function toRelative(p: string): string {
+function toRelative(p: string, worktreeRoot: string): string {
   if (!p) return ""
   const normalized = path.normalize(p)
   if (path.isAbsolute(normalized) && worktreeRoot) {
@@ -21,19 +14,38 @@ function toRelative(p: string): string {
   return normalized
 }
 
-export function recordChange(filePath: string, type: ChangeType): void {
-  const rel = toRelative(filePath)
-  if (!rel) return
-  changes.set(rel, type)
+export function createChangedFilesStore(root: string) {
+  return bindStore(root, new Map<string, ChangeType>())
 }
 
-export function getChanges(): Map<string, ChangeType> {
-  return new Map(changes)
+function bindStore(root: string, changes: Map<string, ChangeType>) {
+  return {
+    recordChange(filePath: string, type: ChangeType) {
+      const rel = toRelative(filePath, root)
+      if (rel) changes.set(rel, type)
+    },
+    getChanges: () => new Map(changes),
+    clearChanges: () => changes.clear(),
+    hasChanges: () => changes.size > 0,
+    buildTree: (filter?: ChangeType) => treeFor(changes, filter),
+    getChangedPaths: (filter?: ChangeType) => pathsFor(changes, filter),
+  }
 }
 
-export function clearChanges(): void {
-  changes.clear()
+export type ChangedFilesStore = ReturnType<typeof createChangedFilesStore>
+
+// Legacy V1 hooks and standalone tools share this facade only.
+const legacyChanges = new Map<string, ChangeType>()
+let legacy = bindStore("", legacyChanges)
+export function initStore(worktree: string): void {
+  legacy = bindStore(worktree || process.cwd(), legacyChanges)
 }
+export const recordChange = (file: string, type: ChangeType) => legacy.recordChange(file, type)
+export const getChanges = () => legacy.getChanges()
+export const clearChanges = () => legacy.clearChanges()
+export const hasChanges = () => legacy.hasChanges()
+export const buildTree = (filter?: ChangeType) => legacy.buildTree(filter)
+export const getChangedPaths = (filter?: ChangeType) => legacy.getChangedPaths(filter)
 
 export type TreeNode = {
   name: string
@@ -71,7 +83,7 @@ function addToTree(
   addToTree(child.children, rest, fullPath, changeType, dirPath)
 }
 
-export function buildTree(filter?: ChangeType): TreeNode[] {
+function treeFor(changes: Map<string, ChangeType>, filter?: ChangeType): TreeNode[] {
   const root: TreeNode[] = []
   for (const [relPath, changeType] of changes) {
     if (filter && changeType !== filter) continue
@@ -91,7 +103,7 @@ export function buildTree(filter?: ChangeType): TreeNode[] {
   return sortNodes(root)
 }
 
-export function getChangedPaths(filter?: ChangeType): Array<{ path: string; changeType: ChangeType }> {
+function pathsFor(changes: Map<string, ChangeType>, filter?: ChangeType): Array<{ path: string; changeType: ChangeType }> {
   const list: Array<{ path: string; changeType: ChangeType }> = []
   for (const [p, t] of changes) {
     if (filter && t !== filter) continue
@@ -99,8 +111,4 @@ export function getChangedPaths(filter?: ChangeType): Array<{ path: string; chan
   }
   list.sort((a, b) => a.path.localeCompare(b.path))
   return list
-}
-
-export function hasChanges(): boolean {
-  return changes.size > 0
 }

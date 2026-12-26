@@ -9,6 +9,14 @@ import type {
   FileChange, HookProfile, LooseRecord, PermissionEvent, ToolArgs, ToolInput,
 } from "./ecc-runtime-support.ts"
 
+import type { ChangedFilesStore } from "./changed-files-store.ts"
+
+type SessionState = {
+  store?: ChangedFilesStore
+  editedFiles: Set<string>
+  pendingToolChanges: Map<string, FileChange>
+}
+
 /** The shared runtime: every hook body lives here exactly once. */
 interface EccRuntime {
   /** V1-shaped hook map (also used by the V2 adapters below). */
@@ -16,7 +24,9 @@ interface EccRuntime {
   /** V1-shaped custom tool record. */
   tool: Record<string, unknown>
   /** ECC context block preserved through compaction (V2 registration uses it). */
-  buildCompactionContext: () => string
+  buildCompactionContext: (sessionID?: string) => string
+  getSessionState: (sessionID?: string) => SessionState
+  dispose: () => void
   /** The project directory this runtime was built for. */
   worktreePath: string
 }
@@ -26,12 +36,13 @@ export async function createEccRuntime(input: {
   $?: unknown
   directory?: string
   worktree?: string
+  sessionScoped?: boolean
 }, pluginDir: string): Promise<EccRuntime> {
   const { client } = input
   const worktreePath = input.worktree || input.directory || process.cwd()
 
-  const editedFiles = new Set<string>()
-  const pendingToolChanges = new Map<string, FileChange>()
+  const sessions = new Map<string, SessionState>()
+  const sessionKey = (id?: string) => input.sessionScoped ? id ?? "" : "legacy"
   const writeKey = (input: ToolInput) => input.callID ?? `path:${getFilePath(input.args)}`
 
   function resolvePath(p: string): string {
@@ -80,11 +91,15 @@ export async function createEccRuntime(input: {
   // entire OpenCode session -- before any hooks could load (see #2530).
   // The relative ".ts" specifier is rewritten to ".js" by tsc in the compiled
   // layout and resolved natively by OpenCode's TS loader in a source layout.
-  let changedFilesStore: typeof import("./changed-files-store.ts") | undefined
+  let createStore: (() => ChangedFilesStore) | undefined
   try {
     const store = await import("./changed-files-store.ts")
-    store.initStore?.(worktreePath)
-    changedFilesStore = store
+    if (input.sessionScoped) {
+      createStore = () => store.createChangedFilesStore(worktreePath)
+    } else {
+      store.initStore(worktreePath)
+      createStore = () => store
+    }
   } catch {
     // Best-effort diagnostic only: deferred via .then() (rather than
     // Promise.resolve(log(...))) so that even a *synchronous* throw inside
@@ -103,6 +118,17 @@ export async function createEccRuntime(input: {
       )
       .catch(() => {})
   }
+
+  function getSessionState(sessionID?: string): SessionState {
+    const key = sessionKey(sessionID)
+    const existing = sessions.get(key)
+    if (existing) return existing
+    const state: SessionState = { store: createStore?.(), editedFiles: new Set(), pendingToolChanges: new Map() }
+    // Malformed V2 calls get a transient state, never a shared anonymous session.
+    if (typeof key === "string" && key) sessions.set(key, state)
+    return state
+  }
+  if (!input.sessionScoped) getSessionState()
 
   // Claude Code routes post:skill:track through
   // scripts/hooks/posttooluse-dispatcher.js, which OpenCode never invokes.
@@ -225,8 +251,9 @@ export async function createEccRuntime(input: {
     }
   }
 
-  const recordChanges = async (changes: FileChange[], runPostEdit: boolean) => {
+  const recordChanges = async (changes: FileChange[], runPostEdit: boolean, sessionID?: string) => {
     if (!changes.length) return
+    const { store: changedFilesStore, editedFiles } = getSessionState(sessionID)
     const previous = changedFilesStore?.getChanges()
     for (const change of changes) {
       const relative = path.relative(worktreePath, resolvePath(change.path))
@@ -261,7 +288,7 @@ export async function createEccRuntime(input: {
           } catch {
             type = "modified"
           }
-          pendingToolChanges.set(writeKey(input), { path: filePath, type })
+          getSessionState(input.sessionID).pendingToolChanges.set(writeKey(input), { path: filePath, type })
         }
       }
 
@@ -311,18 +338,22 @@ export async function createEccRuntime(input: {
    */
   const onToolAfter = async (input: ToolInput, output: unknown) => {
     try {
-      const key = input.tool === "write" ? writeKey(input) : undefined
-      const pending = key === undefined ? undefined : pendingToolChanges.get(key)
-      if (key !== undefined) pendingToolChanges.delete(key)
+      let pending: FileChange | undefined
+      if (input.tool === "write") {
+        const { pendingToolChanges } = getSessionState(input.sessionID)
+        const key = writeKey(input)
+        pending = pendingToolChanges.get(key)
+        pendingToolChanges.delete(key)
+      }
       const isSkill = input.tool.trim().toLowerCase() === "skill"
       if (input.status === "error" && !isSkill) return
 
       // V1 dispatches file.edited separately. V2 only has the completed tool event.
       const filePath = getFilePath(input.args)
       if ((input.tool === "write" || input.tool === "edit") && filePath) {
-        await recordChanges([pending ?? { path: filePath, type: "modified" }], input.status === "completed")
+        await recordChanges([pending ?? { path: filePath, type: "modified" }], input.status === "completed", input.sessionID)
       } else if (input.tool === "patch" && input.status === "completed") {
-        await recordChanges(patchChanges(output, worktreePath), true)
+        await recordChanges(patchChanges(output, worktreePath), true, input.sessionID)
       }
 
       // Check if a TypeScript file was edited
@@ -372,7 +403,8 @@ export async function createEccRuntime(input: {
   }
 
   /** Session Created Hook (Equivalent to Claude Code SessionStart hook). */
-  const onSessionCreated = async () => {
+  const onSessionCreated = async (sessionID?: string) => {
+    getSessionState(sessionID)
     if (!hookEnabled("session:start", ["minimal", "standard", "strict"])) return
     log("info", `[ECC] Session started - profile=${currentProfile}`)
     if (hasProjectFile("CLAUDE.md")) {
@@ -384,9 +416,13 @@ export async function createEccRuntime(input: {
    * Session Idle Hook (Equivalent to Claude Code Stop hook): console.log
    * audit on all edited files + desktop notification.
    */
-  const onSessionIdle = async () => {
+  const onSessionIdle = async (sessionID?: string) => {
+    const state = sessions.get(sessionKey(sessionID))
+    if (!state?.editedFiles.size) return
+    // Drain before awaiting I/O so concurrent edits survive for the next audit.
+    const editedFiles = [...state.editedFiles]
+    state.editedFiles.clear()
     if (!hookEnabled("stop:check-console-log", ["minimal", "standard", "strict"])) return
-    if (editedFiles.size === 0) return
 
     log("info", "[ECC] Session idle - running console.log audit")
 
@@ -438,18 +474,17 @@ export async function createEccRuntime(input: {
       const errorMessage = error instanceof Error ? error.message : String(error)
       log("debug", `[ECC] Desktop notification failed: ${errorMessage}`)
     }
-
-    // Clear tracked files for next task
-    editedFiles.clear()
   }
 
   /** Session Deleted Hook (Equivalent to Claude Code SessionEnd hook). */
-  const onSessionDeleted = async () => {
+  const onSessionDeleted = async (sessionID?: string) => {
+    const key = sessionKey(sessionID)
+    const state = sessions.get(key)
+    if (!state && input.sessionScoped) return
+    sessions.delete(key)
+    state?.store?.clearChanges()
     if (!hookEnabled("session:end-marker", ["minimal", "standard", "strict"])) return
     log("info", "[ECC] Session ended - cleaning up")
-    editedFiles.clear()
-    changedFilesStore?.clearChanges?.()
-    pendingToolChanges.clear()
   }
 
   /** File Watcher Hook (OpenCode-only): keeps tracking in sync with external edits. */
@@ -459,7 +494,7 @@ export async function createEccRuntime(input: {
     else if (event.type === "delete" || event.type === "remove") changeType = "deleted"
     await recordChanges([{ path: event.path, type: changeType }], false)
     if (event.type === "change" && /\.(ts|tsx|js|jsx)$/.test(event.path)) {
-      editedFiles.add(event.path)
+      getSessionState().editedFiles.add(event.path)
     }
   }
 
@@ -544,7 +579,7 @@ export async function createEccRuntime(input: {
   }
 
   /** ECC context block preserved through compaction. */
-  function buildCompactionContext(): string {
+  function buildCompactionContext(sessionID?: string): string {
     const contextBlock = [
       "# ECC Context (preserve across compaction)",
       "",
@@ -560,7 +595,8 @@ export async function createEccRuntime(input: {
     ]
 
     // Include recently edited files
-    if (editedFiles.size > 0) {
+    const editedFiles = sessions.get(sessionKey(sessionID))?.editedFiles
+    if (editedFiles?.size) {
       contextBlock.push("## Recently Edited Files")
       for (const f of editedFiles) {
         contextBlock.push(`- ${f}`)
@@ -663,5 +699,5 @@ export async function createEccRuntime(input: {
     "permission.ask": onPermissionAsk,
   }
 
-  return { hooks, tool, buildCompactionContext, worktreePath }
+  return { hooks, tool, buildCompactionContext, worktreePath, getSessionState, dispose: () => sessions.clear() }
 }

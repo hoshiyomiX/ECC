@@ -248,7 +248,7 @@ function createMockV2Context(directory, options = {}) {
     return reg
   }
   return {
-    location: { directory },
+    location: { directory, workspaceID: options.workspaceID },
     state,
     tool: {
       hook: hookFor("tool"),
@@ -263,19 +263,21 @@ function createMockV2Context(directory, options = {}) {
     session: { hook: hookFor("session") },
     permission: { hook: hookFor("permission"), assert: options.assertPermission },
     event: {
-      subscribe: ({ signal }) => {
+      subscribe: ({ signal, types }) => {
         state.subscribeCalls++
-        return {
-          [Symbol.asyncIterator]() {
-            return {
-              next: () =>
-                new Promise((resolve, reject) => {
-                  if (signal.aborted) reject(new Error("aborted"))
-                  else signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true })
-                }),
-            }
-          },
-        }
+        state.types = types
+        state.signal = signal
+        let send
+        signal.addEventListener("abort", () => send?.(null), { once: true })
+        state.emit = event => new Promise(done => send({ event, done }))
+        return (async function* () {
+          while (!signal.aborted) {
+            const item = await new Promise(resolve => { send = resolve })
+            if (!item) return
+            yield item.event
+            item.done()
+          }
+        })()
       },
     },
   }
@@ -295,8 +297,6 @@ async function main() {
     let dispose
     try {
       dispose = await definition.setup(ctx)
-      const store = await import("../.opencode/dist/plugins/lib/changed-files-store.js")
-      store.clearChanges()
       resetSpawns()
       const files = async () => {
         const result = await ctx.state.tools.get("changed-files").execute({ format: "json" }, { sessionID })
@@ -311,6 +311,99 @@ async function main() {
       resetSpawns()
     }
   })
+  const list = async (ctx, sessionID) => JSON.parse((await ctx.state.tools.get("changed-files")
+    .execute({ format: "json" }, { sessionID })).content)
+  const compact = async (ctx, sessionID) => {
+    const event = { sessionID, system: [{ type: "text", text: "host" }] }
+    await ctx.state.handlers["session.compaction"](event)
+    assert.strictEqual(event.system[0].text, "host")
+    return event.system[1].text
+  }
+  const edit = (ctx, sessionID, file) => ctx.state.handlers["tool.execute.after"]({
+    tool: "edit", sessionID, input: { path: file }, status: "completed",
+  })
+  const sessionTests = [
+    ["V2 isolates pending writes, changes and compaction across sessions and roots", () =>
+      withTempProject([], first => withTempProject([], async second => {
+        const a = createMockV2Context(first)
+        const b = createMockV2Context(second)
+        const clean = await Promise.all([definition.setup(a), definition.setup(b)])
+        try {
+          const write = (sessionID, file) => ({ tool: "write", id: "same", sessionID, input: { path: path.join(first, file) } })
+          const one = write("A", "only-a.ts")
+          const two = write("B", "only-b.ts")
+          const hooks = a.state.handlers
+          await hooks["tool.execute.before"](one)
+          await hooks["tool.execute.before"](two)
+          await hooks["tool.execute.after"]({ ...one, status: "completed" })
+          assert.strictEqual((await list(a, "B")).changed, false)
+          assert.strictEqual((await list(a, undefined)).changed, false)
+          assert.doesNotMatch(await compact(a, "B"), /only-a/)
+          await hooks["tool.execute.after"]({ ...two, status: "completed" })
+          await edit(b, "A", path.join(second, "only-a.ts"))
+          assert.deepStrictEqual((await list(b, "A")).files, [{ path: "only-a.ts", changeType: "modified" }])
+          assert.deepStrictEqual((await list(a, "A")).files, [{ path: "only-a.ts", changeType: "added" }])
+          assert.deepStrictEqual((await list(a, "B")).files, [{ path: "only-b.ts", changeType: "added" }])
+        } finally { await Promise.all(clean.map(fn => fn())) }
+      }))],
+    ["V2 idle drains only one audit buffer and deletion requires matching location and session", () =>
+      withTempProject([], async directory => {
+        const ctx = createMockV2Context(directory, { workspaceID: "one" })
+        const dispose = await definition.setup(ctx)
+        const emit = (type, sessionID, location = ctx.location) => ctx.state.emit({ type, location, data: { sessionID } })
+        try {
+          await emit("session.created", "A")
+          await edit(ctx, "A", "only-a.ts")
+          await edit(ctx, "B", "only-b.ts")
+          const before = await list(ctx, "A")
+          await emit("session.deleted", "A", { ...ctx.location, directory: directory + "-other" })
+          await emit("session.deleted", "A", { directory, workspaceID: "two" })
+          await emit("session.deleted", "unknown")
+          await emit("filesystem.changed")
+          assert.deepStrictEqual(await list(ctx, "A"), before)
+          await emit("session.idle", "B")
+          assert.match(await compact(ctx, "A"), /only-a/)
+          assert.doesNotMatch(await compact(ctx, "B"), /only-b/)
+          await emit("session.deleted", "A")
+          assert.strictEqual((await list(ctx, "A")).changed, false)
+          assert.doesNotMatch(await compact(ctx, "A"), /only-a/)
+          assert.strictEqual((await list(ctx, "B")).files[0].path, "only-b.ts")
+          assert.deepStrictEqual(ctx.state.types, ["session.created", "session.idle", "session.deleted"])
+        } finally { await dispose() }
+      })],
+    ["V2 guard separates workspaces and stale cleanup cannot release a replacement", () =>
+      withTempProject([], async directory => {
+        const make = workspaceID => createMockV2Context(directory, { workspaceID })
+        const old = make("one"), other = make("two"), retry = make("one"), duplicate = make("one")
+        const clean = [await definition.setup(old), await definition.setup(other)]
+        try {
+          assert.strictEqual(other.state.subscribeCalls, 1)
+          await edit(old, "A", "old.ts")
+          await clean[0]()
+          assert.ok(old.state.signal.aborted)
+          assert.strictEqual((await list(old, "A")).changed, false)
+          clean.push(await definition.setup(retry))
+          assert.strictEqual(retry.state.subscribeCalls, 1)
+          assert.strictEqual((await list(retry, "A")).changed, false)
+          await clean[0]()
+          clean.push(await definition.setup(duplicate))
+          assert.strictEqual(duplicate.state.subscribeCalls, 0)
+          assert.ok(old.state.regObjects.every(r => r.disposed === 1))
+          assert.ok(!retry.state.signal.aborted && !other.state.signal.aborted)
+        } finally { await Promise.all(clean.map(fn => fn())) }
+      })],
+    ["V2 releases guard when startup throws before the first registration", () =>
+      withTempProject([], async directory => {
+        const info = console.info
+        try {
+          console.info = () => { throw new Error("startup failed") }
+          await assert.rejects(definition.setup(createMockV2Context(directory)), /startup failed/)
+        } finally { console.info = info }
+        const retry = createMockV2Context(directory)
+        const dispose = await definition.setup(retry)
+        try { assert.strictEqual(retry.state.subscribeCalls, 1) } finally { await dispose() }
+      })],
+  ]
   const tests = [
     [
       "plugin initializes and hooks stay usable when plugins/lib is missing",
@@ -1045,6 +1138,7 @@ async function main() {
         resetSpawns()
       }),
     ],
+    ...sessionTests,
     [
       "V2 analyzer reads each instance manifest after host approval without paths in the call",
       async () => withTempProject([], async (first) => withTempProject([], async (second) => {

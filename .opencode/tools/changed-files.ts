@@ -1,5 +1,5 @@
 import { tool, type ToolDefinition } from "./tool.ts"
-import type { ChangeType, TreeNode } from "../plugins/lib/changed-files-store.ts"
+import type { ChangedFilesStore, ChangeType, TreeNode } from "../plugins/lib/changed-files-store.ts"
 
 const INDICATORS: Record<ChangeType, string> = {
   added: "+",
@@ -27,7 +27,6 @@ function renderTree(nodes: TreeNode[], indent: string): string {
 // file, so a static import failure here previously took down the entire
 // tools module -- and with it, the whole OpenCode session -- on the very
 // first tool-loading pass (see #2530).
-type ChangedFilesStore = typeof import("../plugins/lib/changed-files-store.ts")
 let changedFilesStorePromise: Promise<ChangedFilesStore> | undefined
 
 async function loadChangedFilesStore(): Promise<ChangedFilesStore> {
@@ -60,7 +59,11 @@ const changedFilesTool: ToolDefinition = tool({
       .describe("Output format: tree for terminal display, json for structured data (default: tree)"),
   },
   async execute(args, context) {
-    const { buildTree, getChangedPaths, hasChanges } = await loadChangedFilesStore()
+    const store = context && "changedFilesStore" in context
+      ? context.changedFilesStore as ChangedFilesStore | undefined
+      : await loadChangedFilesStore()
+    if (!store) throw new Error("Changed-files tracking unavailable. Run `ecc repair --target opencode`.")
+    const { buildTree, getChangedPaths, hasChanges } = store
     const filter = args.filter === "all" || !args.filter ? undefined : (args.filter as ChangeType)
     const format = args.format ?? "tree"
 
