@@ -213,17 +213,8 @@ export const ECCHooksPluginDefinition = {
       registrations.push(
         await ctx.permission.hook(
           "evaluate",
-          safe("permission.evaluate", async (event: LooseRecord) => {
-            const action = String(event.action ?? "")
-            const resource = String(event.resources?.[0] ?? "")
-            const decision = await hooks["permission.ask"]({ tool: action, args: resource })
-            // approved === true -> allow; approved undefined/false -> keep the
-            // configured decision (V1 semantics, never a hard deny on drift).
-            if (decision?.approved === true) {
-              event.effect = "allow"
-              event.message = `ECC: ${decision.reason}`
-            }
-          }),
+          // Observation only: V1 permission.ask can approve reads and log resources.
+          async () => {},
         ),
       )
     }
@@ -248,26 +239,32 @@ export const ECCHooksPluginDefinition = {
             },
             execute: async (input: any, context: any) => {
               const mod = await loadToolModule("changed-files", PLUGIN_DIR)
-              const result = await mod.execute(input ?? {}, context ?? { directory: worktreePath, worktree: worktreePath })
+              const result = await mod.execute(input ?? {}, { ...context, directory: worktreePath, worktree: worktreePath })
               return { content: String(result) }
             },
           })
           editor.add({
             name: "dependency-analyzer",
             description:
-              "Analyze project dependencies for outdated packages, security vulnerabilities, and unused dependencies. Supports npm, pnpm, yarn, and bun.",
+              "List direct production, development and peer dependencies declared in package.json. Inventory only; no audits or fixes.",
             input: {
               type: "object",
               properties: {
-                type: { type: "string", enum: ["all", "outdated", "security", "unused"], description: "Type of analysis to run (default: all)" },
-                fix: { type: "boolean", description: "Attempt to fix issues automatically (default: false)" },
-                depth: { type: "number", description: "Depth of dependency analysis (default: 1)" },
+                type: { type: "string", enum: ["all", "outdated", "security", "unused"], description: "Legacy option; inventory only" },
+                fix: { type: "boolean", description: "Ignored; read-only inventory" },
+                depth: { type: "number", description: "Ignored; direct dependencies only" },
               },
               additionalProperties: false,
             },
             execute: async (input: any, context: any) => {
+              const { sessionID, agent, messageID, id } = context
+              await ctx.permission.assert({
+                sessionID, agent, action: "read",
+                resources: [path.join(worktreePath, "package.json")],
+                source: { type: "tool", messageID, id },
+              })
               const mod = await loadToolModule("dependency-analyzer", PLUGIN_DIR)
-              const result = await mod.execute(input ?? {}, context ?? { directory: worktreePath, worktree: worktreePath })
+              const result = await mod.execute(input ?? {}, { ...context, directory: worktreePath, worktree: worktreePath })
               return { content: String(result) }
             },
           })

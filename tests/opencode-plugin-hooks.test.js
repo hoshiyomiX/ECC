@@ -224,7 +224,7 @@ function unquotedMetachars(commandLine) {
  * and dispose behavior can be observed.
  */
 function createMockV2Context(directory, options = {}) {
-  const state = { registered: [], handlers: {}, regObjects: [], subscribeCalls: 0, transform: null }
+  const state = { registered: [], handlers: {}, regObjects: [], subscribeCalls: 0, tools: new Map() }
   const makeReg = (key) => {
     const reg = {
       key,
@@ -254,14 +254,14 @@ function createMockV2Context(directory, options = {}) {
       hook: hookFor("tool"),
       transform: async (fn) => {
         const reg = makeReg("tool.transform")
-        state.transform = fn
+        await fn({ add: (tool) => state.tools.set(tool.name, tool) })
         state.regObjects.push(reg)
         return reg
       },
     },
     shell: { hook: hookFor("shell") },
     session: { hook: hookFor("session") },
-    permission: { hook: hookFor("permission") },
+    permission: { hook: hookFor("permission"), assert: options.assertPermission },
     event: {
       subscribe: ({ signal }) => {
         state.subscribeCalls++
@@ -286,7 +286,7 @@ async function main() {
 
   process.on("unhandledRejection", (reason) => unhandledRejections.push(reason))
   installSpawnSpy()
-  const { ECCHooksPlugin } = await loadPlugin()
+  const { ECCHooksPlugin, default: definition } = await loadPlugin()
   const tests = [
     [
       "plugin initializes and hooks stay usable when plugins/lib is missing",
@@ -1000,10 +1000,11 @@ async function main() {
         // Let the queued 'error' emission fire.
         await new Promise((resolve) => setTimeout(resolve, 50))
 
-        assert.ok(
-          spawnCalls.length >= 1,
-          `expected a detached notification spawn, got ${spawnCalls.length}`,
-        )
+        if (process.platform === "android") {
+          assert.strictEqual(spawnCalls.length, 0, "Android has no desktop notification backend")
+        } else {
+          assert.ok(spawnCalls.length >= 1, `expected a detached notification spawn, got ${spawnCalls.length}`)
+        }
         for (const call of spawnCalls) {
           assert.strictEqual(call.options.detached, true)
           assert.strictEqual(call.options.shell, false)
@@ -1018,6 +1019,64 @@ async function main() {
         // If we got here, the host survived the notification failure.
         assert.ok(client.logs.length >= 0)
         resetSpawns()
+      }),
+    ],
+    [
+      "V2 analyzer reads each instance manifest after host approval without paths in the call",
+      async () => withTempProject([], async (first) => withTempProject([], async (second) => {
+        const requestsByProject = [[], []]
+        const names = ["demo", "other"]
+        const contexts = [first, second].map((directory, index) => createMockV2Context(directory, {
+          assertPermission: async request => {
+            const requests = requestsByProject[index]
+            requests.push(request)
+            // The manifest only becomes available after approval of the first read.
+            if (requests.length === 1) {
+              fs.writeFileSync(path.join(directory, "package.json"), JSON.stringify({ dependencies: { [names[index]]: "1" } }))
+            }
+          },
+        }))
+        const disposers = await Promise.all(contexts.map(ctx => definition.setup(ctx)))
+        try {
+          for (const [index, ctx] of contexts.entries()) {
+            const manifest = path.join(ctx.location.directory, "package.json")
+            const requests = requestsByProject[index]
+            const call = { sessionID: `ses_${index}`, agent: "build", messageID: `msg_${index}`, id: `call_${index}`, signal: new AbortController().signal }
+            const analyzer = ctx.state.tools.get("dependency-analyzer")
+            const report = JSON.parse((await analyzer.execute({}, call)).content)
+            assert.strictEqual(report.success, true, report.error)
+            assert.strictEqual(report.dependencies[0].name, names[index])
+            assert.strictEqual(report.summary.total, 1)
+            assert.deepStrictEqual(requests[0], {
+              sessionID: call.sessionID, agent: call.agent, action: "read", resources: [manifest],
+              source: { type: "tool", messageID: call.messageID, id: call.id },
+            })
+            fs.unlinkSync(manifest)
+            const missing = JSON.parse((await analyzer.execute({}, call)).content)
+            assert.strictEqual(missing.success, false)
+            assert.match(missing.error, /package.json not found/)
+            assert.strictEqual(requests.length, 2)
+            assert.match(analyzer.description, /package\.json/)
+            const changes = await ctx.state.tools.get("changed-files").execute({ format: "json" }, call)
+            assert.strictEqual(typeof JSON.parse(changes.content).changed, "boolean")
+          }
+        } finally {
+          await Promise.all(disposers.map(dispose => dispose()))
+        }
+      })),
+    ],
+    [
+      "V2 analyzer propagates permission rejection instead of returning tool output",
+      async () => withTempProject([], async (directory) => {
+        const denied = new Error("read denied")
+        const ctx = createMockV2Context(directory, { assertPermission: async () => { throw denied } })
+        const dispose = await definition.setup(ctx)
+        try {
+          const call = { sessionID: "ses_a", agent: "build", messageID: "msg_a", id: "call_a", signal: new AbortController().signal }
+          await assert.rejects(ctx.state.tools.get("dependency-analyzer").execute({}, call), error => error === denied)
+        } finally {
+          await dispose()
+        }
       }),
     ],
     [
@@ -1039,11 +1098,12 @@ async function main() {
         )
         assert.strictEqual(ctx.state.subscribeCalls, 1)
 
-        // Executing the registered permission callback: read-only allows,
-        // bash never auto-allows (T02 end-to-end through the V2 surface).
-        const readEvent = { action: "read", resources: ["src/index.ts"] }
-        await ctx.state.handlers["permission.evaluate"](readEvent)
-        assert.strictEqual(readEvent.effect, "allow")
+        for (const effect of ["ask", "deny", "allow"]) {
+          const readEvent = { action: "read", resources: ["src/index.ts", "src/other.ts"], effect, message: "host decision" }
+          await ctx.state.handlers["permission.evaluate"](readEvent)
+          assert.strictEqual(readEvent.effect, effect)
+          assert.strictEqual(readEvent.message, "host decision")
+        }
 
         const bashEvent = { action: "bash", resources: ["npx prettier --write x.ts"] }
         await ctx.state.handlers["permission.evaluate"](bashEvent)
@@ -1111,10 +1171,8 @@ async function main() {
         assert.strictEqual(typeof shellEvent.env, "object")
 
         // Custom tools arrive through the transform editor.
-        const added = []
-        await ctx.state.transform({ add: (t) => added.push(t.name) })
-        assert.ok(added.includes("changed-files"))
-        assert.ok(added.includes("dependency-analyzer"))
+        assert.ok(ctx.state.tools.has("changed-files"))
+        assert.ok(ctx.state.tools.has("dependency-analyzer"))
 
         // A second setup for the SAME directory must not double-register.
         const ctx2 = createMockV2Context(projectDir)

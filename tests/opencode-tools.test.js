@@ -1,8 +1,8 @@
 /**
  * Tests for OpenCode custom tools
  * 
- * Tests the 7 custom tools: run-tests, check-coverage, security-audit, 
- * format-code, lint-check, git-summary, changed-files
+ * Tests the 8 custom tools: run-tests, check-coverage, security-audit,
+ * format-code, lint-check, git-summary, changed-files, dependency-analyzer
  */
 
 const assert = require("node:assert")
@@ -43,6 +43,7 @@ async function loadTools() {
     "lint-check.js",
     "git-summary.js",
     "changed-files.js",
+    "dependency-analyzer.js",
     "run-tests.js",
     "check-coverage.js",
     "security-audit.js",
@@ -87,6 +88,24 @@ async function main() {
 
   const tools = await loadTools()
   const tests = []
+
+  tests.push([
+    "dependency-analyzer: inventory distinguishes skipped checks from clean results",
+    async () => withTempProject([], async (directory) => {
+      fs.writeFileSync(path.join(directory, "package.json"), JSON.stringify({
+        dependencies: { demo: "1" }, devDependencies: { test: "2" }, peerDependencies: { peer: "3" },
+      }))
+      const tool = tools.dependencyanalyzer
+      const report = JSON.parse(await tool.execute({ type: "security", fix: true }, createMockContext(directory)))
+      assert.strictEqual(report.success, true)
+      assert.deepStrictEqual(report.dependencies.map(d => d.type), ["production", "development", "peer"])
+      assert.deepStrictEqual(report.summary, { total: 3, outdated: null, vulnerable: null, unused: null })
+      assert.deepStrictEqual(report.checks, { outdated: "not_run", security: "not_run", unused: "not_run" })
+      assert.strictEqual(report.fixMode, false)
+      assert.ok(!report.recommendations.includes("No critical dependency issues found."))
+      assert.match(tool.description, /package\.json/)
+    }),
+  ])
 
   // Test format-code tool
   if (tools.formatcode) {
