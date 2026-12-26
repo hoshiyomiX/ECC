@@ -304,7 +304,7 @@ async function main() {
       }
       const before = event => ctx.state.handlers["tool.execute.before"]({ sessionID, ...event })
       const after = event => ctx.state.handlers["tool.execute.after"]({ sessionID, ...event })
-      await check({ before, after, files })
+      await check({ before, after, files, directory })
     } finally {
       await dispose?.()
       restoreEnv({ ECC_HOOK_PROFILE: previousProfile })
@@ -1247,6 +1247,21 @@ async function main() {
         await after({ tool: "edit", id: "e2", input: write.input, status: "completed", result: {} })
         assert.deepStrictEqual(await files(), [{ path: "new.ts", changeType: "added" }])
         assert.strictEqual(spawnCalls.filter(c => c.args.join(" ").includes("prettier")).length, 2)
+      }),
+    ],
+    [
+      "V2 patch formats relative and absolute aliases once and keeps the addition",
+      strictMutation(async ({ after, files, directory }) => {
+        await after({
+          tool: "patch", id: "aliases", input: {}, status: "completed",
+          result: { metadata: { files: [
+            { file: "a.ts", status: "added" },
+            { file: path.join(directory, "a.ts"), status: "modified" },
+          ] } },
+        })
+        const formats = spawnCalls.filter(call => call.args.join(" ").includes("prettier"))
+        assert.strictEqual(formats.length, 1)
+        assert.deepStrictEqual(await files(), [{ path: "a.ts", changeType: "added" }])
       }),
     ],
     [

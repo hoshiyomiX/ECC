@@ -28,7 +28,7 @@ export interface ToolInput {
 export type FileChange = { path: string; type: "added" | "modified" | "deleted" }
 
 /** Core 2.4.4 reports the destination alone for moves. Never infer changes from patch text. */
-export function patchChanges(result: unknown): FileChange[] {
+export function patchChanges(result: unknown, worktreePath: string): FileChange[] {
   const files: unknown = (result as LooseRecord | null)?.metadata?.files
   if (!Array.isArray(files)) return []
   const changes = new Map<string, FileChange>()
@@ -36,7 +36,7 @@ export function patchChanges(result: unknown): FileChange[] {
     const { file, status } = entry ?? {}
     if (typeof file !== "string" || !file.trim() || file.includes("\0")) continue
     if (status !== "added" && status !== "modified" && status !== "deleted") continue
-    const key = path.normalize(file)
+    const key = path.resolve(worktreePath, file)
     const type = status === "modified" && changes.get(key)?.type === "added" ? "added" : status
     changes.set(key, { path: file, type })
   }

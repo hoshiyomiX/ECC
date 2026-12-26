@@ -322,7 +322,7 @@ export async function createEccRuntime(input: {
       if ((input.tool === "write" || input.tool === "edit") && filePath) {
         await recordChanges([pending ?? { path: filePath, type: "modified" }], input.status === "completed")
       } else if (input.tool === "patch" && input.status === "completed") {
-        await recordChanges(patchChanges(output), true)
+        await recordChanges(patchChanges(output, worktreePath), true)
       }
 
       // Check if a TypeScript file was edited
